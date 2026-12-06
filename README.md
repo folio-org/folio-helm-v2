@@ -99,9 +99,17 @@ This approach ensures seamless deployments and maintenance of the FOLIO project 
 
 Please DO NOT forget to increase the Chart version if changes were made.
 
-After merging Pull Request to the master branch the
-job https://jenkins-aws.indexdata.com/job/folioRancher/job/folioDevOpsTools/job/indexFolioHelmCharts/
-will run, package and index chart in Nexus automatically.
+After a Pull Request is merged to the master branch, the changed charts are packaged and published to Nexus by
+the Jenkins job that runs the `Jenkinsfile` of this repository. The job is started manually; its parameters:
+
+- `HELM_BRANCH`: branch to package the charts from; `folio-helm-v2` accepts charts from `master` only
+- `HELM_NEXUS_REPOSITORY`: `folio-helm-v2` or `folio-helm-v2-test`
+- `INDEX_ALL`: publish every chart; `CHARTS`: publish the listed charts; neither: the charts changed by the last commit
+- `DRY_RUN`: package the charts without uploading them
+
+The job runs `scripts/index-charts.sh`, which can also be run locally (`scripts/index-charts.sh --help`). A chart
+version that is already in Nexus is skipped, so bump `version` in `Chart.yaml` to publish a change. Chart dependencies
+must be `file://` ones.
 
 ## Prerequisites
 
