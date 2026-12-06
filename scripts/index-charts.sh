@@ -23,6 +23,7 @@ NEXUS_BASE_URL="${NEXUS_BASE_URL:-https://repository.folio.org/repository}"
 HELM_NEXUS_REPOSITORY="${HELM_NEXUS_REPOSITORY:-folio-helm-v2}"
 DIFF_BASE="HEAD~1"
 INDEX_ALL=false
+MGR_ONLY=false
 DRY_RUN=false
 ASSUME_YES=false
 CHARTS_DIR="charts"
@@ -43,8 +44,9 @@ Package Helm charts and upload them to a Nexus Helm repository.
 
 Chart selection (default: charts changed vs. --base):
   -a, --all                Index all charts in ./${CHARTS_DIR}
+  -m, --mgr-only           Index only the mgr-* charts (mgr-applications, mgr-tenants, ...)
   -c, --chart NAME         Index a specific chart (name or path); repeatable
-  -b, --base REF           Git ref to diff against (default: ${DIFF_BASE})
+  -b, --base REF          Git ref to diff against (default: ${DIFF_BASE})
 
 Target:
   -r, --repository NAME    Nexus repository: folio-helm-v2 | folio-helm-v2-test
@@ -63,6 +65,7 @@ Examples:
   $(basename "$0") --dry-run                          # what would be pushed for the last commit
   $(basename "$0") -c edge-oai-pmh -r folio-helm-v2-test
   $(basename "$0") --all -r folio-helm-v2-test -y
+  $(basename "$0") --mgr-only --dry-run               # only the mgr-* charts
 EOF
 }
 
@@ -72,6 +75,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -a|--all)        INDEX_ALL=true; shift ;;
+    -m|--mgr-only)   MGR_ONLY=true; shift ;;
     -c|--chart)      [[ $# -ge 2 ]] || die "$1 requires a value"; EXPLICIT_CHARTS+=("$2"); shift 2 ;;
     -b|--base)       [[ $# -ge 2 ]] || die "$1 requires a value"; DIFF_BASE="$2"; shift 2 ;;
     -r|--repository) [[ $# -ge 2 ]] || die "$1 requires a value"; HELM_NEXUS_REPOSITORY="$2"; shift 2 ;;
@@ -87,6 +91,7 @@ case "${HELM_NEXUS_REPOSITORY}" in
   folio-helm-v2|folio-helm-v2-test) ;;
   *) die "Unsupported repository '${HELM_NEXUS_REPOSITORY}' (expected folio-helm-v2 or folio-helm-v2-test)" ;;
 esac
+[[ "${INDEX_ALL}" == true && "${MGR_ONLY}" == true ]] && die "--all and --mgr-only are mutually exclusive"
 NEXUS_BASE_URL="${NEXUS_BASE_URL%/}"
 # Nexus serves repositories under <host>[/context]/repository/<name>/. Without that segment
 # uploads fail with HTTP 405 (the path hits the web UI, not a repository).
@@ -120,6 +125,9 @@ if [[ ${#EXPLICIT_CHARTS[@]} -gt 0 ]]; then
     CHARTS+=("${c}")
   done
   log "Mode: explicit charts"
+elif [[ "${MGR_ONLY}" == true ]]; then
+  while IFS= read -r d; do CHARTS+=("${d}"); done < <(find "${CHARTS_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'mgr-*' | sort)
+  log "Mode: mgr-* charts only"
 elif [[ "${INDEX_ALL}" == true ]]; then
   while IFS= read -r d; do CHARTS+=("${d}"); done < <(find "${CHARTS_DIR}" -mindepth 1 -maxdepth 1 -type d | sort)
   log "Mode: index all charts"
