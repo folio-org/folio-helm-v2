@@ -1,85 +1,106 @@
 #!groovy
 
-@Library('pipelines-shared-library@DEPRECATED-okapi') _
-
 import org.folio.Constants
+import org.folio.jenkins.PodTemplates
+import org.folio.utilities.Logger
 import org.jenkinsci.plugins.workflow.libs.Library
 
+@Library('pipelines-shared-library') _
+
+final String PRODUCTION_REPOSITORY = 'folio-helm-v2'
+final String PRODUCTION_BRANCH = 'master'
+
 properties([
-  buildDiscarder(logRotator(numToKeepStr: '20')),
+  buildDiscarder(logRotator(numToKeepStr: '30')),
   disableConcurrentBuilds(),
-//  pipelineTriggers([[$class: 'GitHubPushTrigger']]),
   parameters([
-    //TODO change HELM_BRANCH value to origin/master before merge
-    gitParameter(name: 'HELM_BRANCH', defaultValue: 'origin/master',
-      description: 'GitHub branch to build an index from', branch: '', branchFilter: '.*', listSize: '0',
-      quickFilterEnabled: true, selectedValue: 'DEFAULT', sortMode: 'ASCENDING', tagFilter: '*',
-      type: 'GitParameterDefinition', useRepository: 'folio-helm-v2'),
-    choice(name: 'HELM_NEXUS_REPOSITORY', choices: ['folio-helm-v2', 'folio-helm-v2-test'],
-      description: 'Nexus repository of folio-helm chart'),
-    booleanParam(name: 'INDEX_ALL', defaultValue: false, description: 'Run index for all charts in folio-helm-v2 repo'),
+    string(name: 'HELM_BRANCH', defaultValue: PRODUCTION_BRANCH, trim: true,
+      description: "Branch of folio-helm-v2 to package the charts from. ${PRODUCTION_REPOSITORY} accepts charts from ${PRODUCTION_BRANCH} only"),
+    choice(name: 'HELM_NEXUS_REPOSITORY', choices: [PRODUCTION_REPOSITORY, 'folio-helm-v2-test'],
+      description: 'Nexus Helm repository to publish to'),
+    booleanParam(name: 'INDEX_ALL', defaultValue: false,
+      description: 'Publish every chart instead of the charts changed by the last commit'),
+    string(name: 'CHARTS', defaultValue: '', trim: true,
+      description: 'Publish only these charts: names separated by spaces or commas. Empty: the charts changed by the last commit'),
+    booleanParam(name: 'DRY_RUN', defaultValue: false,
+      description: 'Package the charts without uploading them'),
     folioParameters.refreshParameters()
   ])
 ])
 
 if (params.REFRESH_PARAMETERS) {
   currentBuild.result = 'ABORTED'
-  error('DRY RUN BUILD, PARAMETERS REFRESHED!')
+  return
 }
 
-currentBuild.displayName = "${params.HELM_NEXUS_REPOSITORY}.${env.BUILD_ID}"
-String chartsRepositoryUrl = "${Constants.FOLIO_GITHUB_URL}/folio-helm-v2.git"
-List chartsForIndex = []
+String branch = params.HELM_BRANCH ?: PRODUCTION_BRANCH
+String repository = params.HELM_NEXUS_REPOSITORY ?: PRODUCTION_REPOSITORY
+boolean indexAll = params.INDEX_ALL ?: false
+boolean dryRun = params.DRY_RUN ?: false
+
+if (!(branch ==~ /[A-Za-z0-9._\/-]+/) || branch.contains('..') || branch.startsWith('-')) {
+  error("Invalid HELM_BRANCH '${branch}'")
+}
+
+List<String> charts = []
+for (String chart : (params.CHARTS ?: '').split(/[\s,]+/)) {
+  if (!chart) {
+    continue
+  }
+  if (!(chart ==~ /[a-z0-9][a-z0-9-]*/)) {
+    error("Invalid chart name '${chart}' in CHARTS")
+  }
+  charts.add(chart)
+}
+
+if (indexAll && charts) {
+  error('INDEX_ALL and CHARTS are mutually exclusive')
+}
+if (repository == PRODUCTION_REPOSITORY && branch != PRODUCTION_BRANCH) {
+  error("${PRODUCTION_REPOSITORY} accepts charts from ${PRODUCTION_BRANCH} only; publish ${branch} to folio-helm-v2-test")
+}
+
+List<String> arguments = ['--yes', '--repository', repository]
+if (indexAll) {
+  arguments.add('--all')
+}
+for (String chart : charts) {
+  arguments.addAll(['--chart', chart])
+}
+if (dryRun) {
+  arguments.add('--dry-run')
+}
+String mode = indexAll ? 'all charts' : (charts ? charts.join(', ') : 'changed by the last commit')
+
+PodTemplates podTemplates = new PodTemplates(this)
+Logger logger = new Logger(this, env.JOB_BASE_NAME)
 
 ansiColor('xterm') {
-  node('jenkins-agent-java17') {
+  podTemplates.rancherAgent {
     try {
-      stage('Init') {
-        println(currentBuild.getBuildCauses())
-        sshagent(credentials: [Constants.GITHUB_CREDENTIALS_ID]) {
-          checkout([
-            $class           : 'GitSCM',
-            branches         : [[name: params.HELM_BRANCH]],
-            extensions       : scm.extensions + [[$class             : 'SubmoduleOption',
-                                                  disableSubmodules  : false,
-                                                  parentCredentials  : false,
-                                                  recursiveSubmodules: true,
-                                                  reference          : '',
-                                                  trackingSubmodules : false]],
-            userRemoteConfigs: [[url: chartsRepositoryUrl]]
-          ])
-          if (params.INDEX_ALL) {
-            currentBuild.description = "Index all charts"
-            chartsForIndex = sh(script: "ls -d charts/*", returnStdout: true).split('\\n')
-          } else {
-            chartsForIndex = sh(script: "git diff HEAD~1 --name-only -- charts/ | cut -d'/' -f1-2 | sort | uniq", returnStdout: true).split('\\n')
-            chartsForIndex.remove("")
-            currentBuild.description = "Triggered by Github"
+      stage('Ini') {
+        buildName("${repository}.${env.BUILD_ID}")
+        buildDescription("${branch}: ${mode}${dryRun ? ' (dry run)' : ''}")
+      }
+
+      stage('Checkout') {
+        checkout scmGit(
+          branches: [[name: "refs/heads/${branch}"]],
+          userRemoteConfigs: [[url: "${Constants.FOLIO_GITHUB_URL}/folio-helm-v2.git"]]
+        )
+      }
+
+      stage('Package and publish') {
+        withEnv(["INDEX_CHARTS_ARGS=${arguments.join(' ')}"]) {
+          withCredentials([usernamePassword(credentialsId: Constants.NEXUS_PUBLISH_CREDENTIALS_ID,
+            usernameVariable: 'NEXUS_USERNAME', passwordVariable: 'NEXUS_PASSWORD')]) {
+            sh 'bash scripts/index-charts.sh $INDEX_CHARTS_ARGS'
           }
         }
       }
-      stage("Package and index charts") {
-        if (!chartsForIndex.isEmpty()) {
-          folioHelm.withK8sClient {
-            chartsForIndex.each {
-              println("Pushing ${it} to repo Nexus...")
-              withCredentials([usernamePassword(credentialsId: Constants.NEXUS_PUBLISH_CREDENTIALS_ID,
-                usernameVariable: 'NEXUS_USERNAME', passwordVariable: 'NEXUS_PASSWORD'),
-              ]) {
-                sh """
-                  CHART_PACKAGE="\$(helm package ${it} --dependency-update | cut -d":" -f2 | tr -d '[:space:]')"
-                  curl -is -u "\$NEXUS_USERNAME:\$NEXUS_PASSWORD" "${Constants.NEXUS_BASE_URL}/${params.HELM_NEXUS_REPOSITORY}/" --upload-file "\$CHART_PACKAGE"
-                """
-              }
-            }
-          }
-        } else {
-          println("No charts for indexing")
-        }
-      }
-    } catch (exception) {
-      println(exception)
-      error(exception.getMessage())
+    } catch (e) {
+      logger.warning("Caught exception: ${e}")
+      error(e.getMessage())
     } finally {
       stage('Cleanup') {
         cleanWs notFailBuild: true

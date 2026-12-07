@@ -92,7 +92,9 @@ case "${HELM_NEXUS_REPOSITORY}" in
   *) die "Unsupported repository '${HELM_NEXUS_REPOSITORY}' (expected folio-helm-v2 or folio-helm-v2-test)" ;;
 esac
 [[ "${INDEX_ALL}" == true && "${MGR_ONLY}" == true ]] && die "--all and --mgr-only are mutually exclusive"
+[[ "${DIFF_BASE}" != -* ]] || die "Invalid --base '${DIFF_BASE}': a git ref cannot start with '-'"
 NEXUS_BASE_URL="${NEXUS_BASE_URL%/}"
+[[ "${NEXUS_BASE_URL}" == https://* ]] || die "Nexus base URL must use https, the credentials are sent to it: '${NEXUS_BASE_URL}'"
 # Nexus serves repositories under <host>[/context]/repository/<name>/. Without that segment
 # uploads fail with HTTP 405 (the path hits the web UI, not a repository).
 [[ "${NEXUS_BASE_URL}" == */repository ]] \
@@ -121,8 +123,10 @@ CHARTS=()
 if [[ ${#EXPLICIT_CHARTS[@]} -gt 0 ]]; then
   for c in "${EXPLICIT_CHARTS[@]}"; do
     c="${c%/}"
-    [[ "${c}" == "${CHARTS_DIR}/"* ]] || c="${CHARTS_DIR}/${c}"
-    CHARTS+=("${c}")
+    c="${c#"${CHARTS_DIR}/"}"
+    [[ "${c}" =~ ^[A-Za-z0-9._-]+$ && "${c}" != "." && "${c}" != ".." ]] \
+      || die "Invalid chart '${c}': expected a chart name from ./${CHARTS_DIR}"
+    CHARTS+=("${CHARTS_DIR}/${c}")
   done
   log "Mode: explicit charts"
 elif [[ "${MGR_ONLY}" == true ]]; then
@@ -179,6 +183,9 @@ if [[ "${DRY_RUN}" == false ]]; then
     echo
   fi
 
+  [[ "${NEXUS_USERNAME}${NEXUS_PASSWORD}" != *[$'\r\n']* ]] \
+    || die "NEXUS_USERNAME and NEXUS_PASSWORD must not contain line breaks"
+
   if [[ "${ASSUME_YES}" == false ]]; then
     [[ -t 0 ]] || die "Refusing to upload non-interactively without --yes"
     read -r -p "Upload ${#VALID_CHARTS[@]} chart(s) to ${HELM_NEXUS_REPOSITORY}? [y/N] " answer
@@ -191,7 +198,11 @@ fi
 # ----------------------------------------------------------------------------
 package_chart() {
   # Prints the path of the produced .tgz on stdout; helm's own output goes to stderr.
-  local chart="$1" out pkg
+  local chart="$1" out pkg remote
+  # Only file:// dependencies (folio-common, common) are allowed, so packaging never
+  # downloads charts from an external repository.
+  remote="$(awk '$1 == "repository:" && $2 !~ /^"?file:\/\// { print $2 }' "${chart}/Chart.yaml")"
+  [[ -z "${remote}" ]] || { printf 'Dependency repository other than file:// in %s/Chart.yaml: %s\n' "${chart}" "${remote}" >&2; return 1; }
   # --dependency-update resolves file:// deps (e.g. folio-common) before packaging.
   out="$(helm package "${chart}" --dependency-update --destination "${WORK_DIR}" 2>&1)" \
     || { printf '%s\n' "${out}" >&2; return 1; }
@@ -201,6 +212,15 @@ package_chart() {
   printf '%s\n' "${pkg}"
 }
 
+curl_auth_config() {
+  # A curl config line with the credentials; backslashes and double quotes are escaped
+  # because curl unescapes quoted config values.
+  local credentials="${NEXUS_USERNAME}:${NEXUS_PASSWORD}"
+  credentials="${credentials//\\/\\\\}"
+  credentials="${credentials//\"/\\\"}"
+  printf 'user = "%s"\n' "${credentials}"
+}
+
 upload_package() {
   local pkg="$1" http_code upload_url allow
   # Explicit full URL (<repo>/<file>.tgz) so the log shows exactly where the PUT goes.
@@ -208,7 +228,7 @@ upload_package() {
   # -K - reads curl config from stdin so credentials are not visible in `ps`.
   # Without --fail, curl exits 0 on HTTP 4xx/5xx, so check the status code explicitly
   # (the Jenkins job silently ignores this; here a failed upload is a failed run).
-  http_code="$(printf 'user = "%s:%s"\n' "${NEXUS_USERNAME}" "${NEXUS_PASSWORD}" \
+  http_code="$(curl_auth_config \
     | curl -sS -K - -o "${WORK_DIR}/curl.out" -D "${WORK_DIR}/curl.hdr" -w '%{http_code}' \
         --upload-file "${pkg}" "${upload_url}")" || return 1
   if [[ "${http_code}" == "409" ]]; then
@@ -240,7 +260,7 @@ url_http_code() {
   # Uses credentials when available (dry runs have none; anonymous read is usually allowed).
   local url="$1" code
   if [[ -n "${NEXUS_USERNAME:-}" && -n "${NEXUS_PASSWORD:-}" ]]; then
-    code="$(printf 'user = "%s:%s"\n' "${NEXUS_USERNAME}" "${NEXUS_PASSWORD}" \
+    code="$(curl_auth_config \
       | curl -sS -I -K - -o /dev/null -w '%{http_code}' --max-time 30 "${url}" 2>/dev/null)" || code="000"
   else
     code="$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 30 "${url}" 2>/dev/null)" || code="000"
