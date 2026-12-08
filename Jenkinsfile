@@ -14,8 +14,7 @@ properties([
   buildDiscarder(logRotator(numToKeepStr: '30')),
   disableConcurrentBuilds(),
   parameters([
-    string(name: 'HELM_BRANCH', defaultValue: PRODUCTION_BRANCH, trim: true,
-      description: "Branch of folio-helm-v2 to package the charts from. ${PRODUCTION_REPOSITORY} accepts charts from ${PRODUCTION_BRANCH} only"),
+    folioParameters.branch('HELM_BRANCH', 'folio-helm-v2'),
     choice(name: 'HELM_NEXUS_REPOSITORY', choices: [PRODUCTION_REPOSITORY, 'folio-helm-v2-test'],
       description: 'Nexus Helm repository to publish to'),
     booleanParam(name: 'INDEX_ALL', defaultValue: false,
